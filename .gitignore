@@ -56,3 +56,5 @@ Thumbs.db
 
 # log files
 *.log
+# Rust
+/target/
