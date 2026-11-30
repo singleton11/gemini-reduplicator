@@ -1,6 +1,0 @@
-[versions]
-telegram = "6.3.0"
-
-
-[libraries]
-telegram = { module = "io.github.kotlin-telegram-bot.kotlin-telegram-bot:telegram", version.ref="telegram" }

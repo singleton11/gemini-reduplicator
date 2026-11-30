@@ -1,0 +1,183 @@
+use super::*;
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{Path, State},
+    http::StatusCode,
+    routing::{get, post},
+};
+use serde_json::{Value, json};
+use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, Notify},
+    time::timeout,
+};
+
+#[tokio::test]
+async fn processes_telegram_messages_with_the_luna_cli() {
+    let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let offset_advanced = Arc::new(Notify::new());
+    let all_replied = Arc::new(Notify::new());
+    let offset_signal = offset_advanced.clone();
+    let reply_signal = all_replied.clone();
+    let app = Router::new()
+        .route(
+            "/bottest/getUpdates",
+            post(move |Json(body): Json<Value>| async move {
+                assert_eq!(body["allowed_updates"], json!(["message"]));
+                if body["offset"] == 105 {
+                    offset_signal.notify_one();
+                    return std::future::pending().await;
+                }
+                assert_eq!(body["offset"], 0);
+                Json(json!({
+                    "ok": true,
+                    "result": [
+                        {"update_id": 100, "message": {"message_id": 3, "chat": {"id": -1}, "text": "купил чай"}},
+                        {"update_id": 101, "message": {"message_id": 4, "chat": {"id": -2}, "photo": [
+                            {"file_id": "small", "width": 50, "height": 50},
+                            {"file_id": "large", "width": 100, "height": 200}
+                        ]}},
+                        {"update_id": 102, "message": {"message_id": 5, "chat": {"id": -2}, "sticker": {
+                            "file_id": "static"
+                        }}},
+                        {"update_id": 103, "message": {"message_id": 6, "chat": {"id": -2}, "sticker": {
+                            "file_id": "animated", "is_animated": true, "thumbnail": {"file_id": "preview"}
+                        }}},
+                        {"update_id": 104, "message": {"message_id": 7, "chat": {"id": -2}, "video": {}}}
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/bottest/getFile",
+            post(|Json(body): Json<Value>| async move {
+                let path = match body["file_id"].as_str().unwrap() {
+                    "large" => "photo.jpg",
+                    "static" => "sticker.webp",
+                    "preview" => "preview.png",
+                    _ => panic!("unexpected requested file"),
+                };
+                Json(json!({"ok": true, "result": {"file_path": path}}))
+            }),
+        )
+        .route(
+            "/file/bottest/{filename}",
+            get(|Path(filename): Path<String>| async move { Bytes::from(filename) }),
+        )
+        .route(
+            "/bottest/sendMessage",
+            post(
+                move |State(sent): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
+                    let mut sent = sent.lock().await;
+                    sent.push(body);
+                    if sent.len() == 5 {
+                        reply_signal.notify_one();
+                    }
+                    Json(json!({"ok": true, "result": {}}))
+                },
+            ),
+        )
+        .with_state(sent.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+
+    let fixture = tempfile::tempdir().unwrap();
+    let executable = fixture.path().join("codex");
+    std::fs::write(
+        &executable,
+        r#"#!/bin/sh
+set -eu
+model=
+media=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --model) model="$2"; shift ;;
+        --image) media="$2"; shift ;;
+    esac
+    shift
+done
+[ "$model" = gpt-6-luna ]
+[ -z "${TELEGRAM_TOKEN:-}" ]
+prompt=$(/bin/cat)
+case "$prompt" in
+    *'купил чай'*) answer='хуечай' ;;
+    *'содержимое всех фотографий'*)
+        if [ -z "$media" ]; then
+            answer='без вложения'
+        else
+            case "$(/bin/cat "$media")" in
+                photo.jpg) answer='фото' ;;
+                sticker.webp) answer='стикер' ;;
+                preview.png) answer='превью' ;;
+                *) exit 2 ;;
+            esac
+        fi ;;
+    *) exit 2 ;;
+esac
+printf '{"type":"item.completed","item":{"type":"agent_message","text":"черновик"}}\n'
+printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$answer"
+printf '{"type":"turn.completed"}\n'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let telegram = Telegram::new(reqwest::Client::new(), &base, "test");
+    let luna = Luna::new(executable);
+    let poller = tokio::spawn(async move { poll(&telegram, &luna).await });
+    timeout(Duration::from_secs(5), async {
+        offset_advanced.notified().await;
+        all_replied.notified().await;
+    })
+    .await
+    .unwrap();
+    poller.abort();
+    let mut sent = sent.lock().await;
+    sent.sort_by_key(|reply| reply["reply_parameters"]["message_id"].as_i64());
+    assert_eq!(sent.len(), 5);
+    for ((message_id, chat_id), (reply, answer)) in [(3, -1), (4, -2), (5, -2), (6, -2), (7, -2)]
+        .into_iter()
+        .zip(
+            sent.iter()
+                .zip(["хуечай", "фото", "стикер", "превью", "без вложения"]),
+        )
+    {
+        assert_eq!(reply["reply_parameters"]["message_id"], message_id);
+        assert_eq!(reply["chat_id"], chat_id);
+        assert_eq!(reply["text"], answer);
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn telegram_errors_do_not_expose_the_bot_token() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(|| async { StatusCode::UNAUTHORIZED });
+    let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+    let telegram = Telegram::new(reqwest::Client::new(), &base, "secret-token");
+    let error = format!("{:#}", telegram.updates(0).await.unwrap_err());
+    assert!(error.contains("401"));
+    assert!(!error.contains("secret-token"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn model_failure_suppresses_drafts() {
+    let fixture = tempfile::tempdir().unwrap();
+    let executable = fixture.path().join("codex");
+    std::fs::write(&executable, r#"#!/bin/sh
+/bin/cat >/dev/null
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"draft"}}' '{"type":"turn.failed","error":{"message":"denied"}}'
+exit 1
+"#).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let error = Luna::new(executable)
+        .respond("test", None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("failed"));
+}

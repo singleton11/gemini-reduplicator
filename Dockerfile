@@ -1,5 +1,16 @@
-FROM openjdk:24-slim
+FROM rust:1.94-bookworm AS build
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY resources ./resources
+RUN cargo build --locked --release
 
-COPY build/tasks/_gemini-reduplicator_executableJarJvm/gemini-reduplicator-jvm-executable.jar /home/app.jar
-
-CMD java -jar /home/app.jar
+FROM node:24-bookworm-slim
+RUN npm install --global @openai/codex@0.172.0 \
+    && install -d -o node -g node /home/node/.codex
+COPY --from=build /app/target/release/gemini-reduplicator /usr/local/bin/gemini-reduplicator
+ENV CODEX_HOME=/home/node/.codex
+USER node
+WORKDIR /home/node
+STOPSIGNAL SIGINT
+ENTRYPOINT ["gemini-reduplicator"]
