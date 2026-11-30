@@ -1,4 +1,5 @@
 mod luna;
+mod responses;
 mod telegram;
 
 #[cfg(all(test, unix))]
@@ -6,6 +7,7 @@ mod tests;
 
 use anyhow::{Context, Result, bail};
 use luna::Luna;
+use responses::Responses;
 use std::{env, path::PathBuf, time::Duration};
 use telegram::{Image, Message, Telegram};
 use tokio::task::JoinSet;
@@ -13,9 +15,44 @@ use tokio::task::JoinSet;
 const TEXT_PROMPT: &str = include_str!("../resources/prompt-template.txt");
 const IMAGE_PROMPT: &str = include_str!("../resources/batch-image-prompt-template.txt");
 
+#[derive(Clone)]
+enum Model {
+    Codex(Luna),
+    OpenAi(Responses),
+}
+
+impl Model {
+    fn from_env() -> Result<Self> {
+        match env::var("OPENAI_API_KEY") {
+            Ok(key) if !key.trim().is_empty() => {
+                let http = reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(10))
+                    .timeout(Duration::from_secs(60))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()?;
+                Ok(Self::OpenAi(Responses::new(
+                    http,
+                    "https://api.openai.com/v1/responses".to_owned(),
+                    key,
+                )))
+            }
+            Ok(_) => bail!("OPENAI_API_KEY is empty"),
+            Err(env::VarError::NotPresent) => Ok(Self::Codex(Luna::new("codex".into()))),
+            Err(error) => Err(error).context("Reading OPENAI_API_KEY"),
+        }
+    }
+
+    async fn respond(&self, prompt: &str, image: Option<Image>) -> Result<String> {
+        match self {
+            Self::Codex(client) => client.respond(prompt, image).await,
+            Self::OpenAi(client) => client.respond(prompt, image).await,
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let luna = Luna::new("codex".into());
+    let luna = Model::from_env()?;
     let mut args = env::args_os().skip(1);
     if let Some(option) = args.next() {
         if option != "--check-model" {
@@ -62,7 +99,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn poll(telegram: &Telegram, luna: &Luna) {
+async fn poll(telegram: &Telegram, luna: &Model) {
     let mut offset = 0;
     let mut workers = JoinSet::new();
     loop {
@@ -101,7 +138,7 @@ async fn poll(telegram: &Telegram, luna: &Luna) {
     }
 }
 
-async fn process_message(telegram: &Telegram, luna: &Luna, message: Message) -> Result<()> {
+async fn process_message(telegram: &Telegram, luna: &Model, message: Message) -> Result<()> {
     let (prompt, image) = match message
         .text
         .as_deref()

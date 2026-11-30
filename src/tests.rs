@@ -126,7 +126,7 @@ printf '{"type":"turn.completed"}\n'
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let telegram = Telegram::new(reqwest::Client::new(), &base, "test");
-    let luna = Luna::new(executable);
+    let luna = Model::Codex(Luna::new(executable));
     let poller = tokio::spawn(async move { poll(&telegram, &luna).await });
     timeout(Duration::from_secs(5), async {
         offset_advanced.notified().await;
@@ -180,4 +180,47 @@ exit 1
         .await
         .unwrap_err();
     assert!(error.to_string().contains("failed"));
+}
+
+#[tokio::test]
+async fn project_key_uses_gpt6_luna_responses_for_text_and_images() {
+    let app = Router::new().route(
+        "/v1/responses",
+        post(
+            |headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers["authorization"], "Bearer fake-project-key");
+                assert_eq!(body["model"], "gpt-6-luna");
+                assert_eq!(body["store"], false);
+                assert_eq!(body["input"][0]["content"][0]["text"], "test");
+                assert_eq!(body["input"][0]["content"][1]["type"], "input_image");
+                assert_eq!(
+                    body["input"][0]["content"][1]["image_url"],
+                    "data:image/png;base64,AAECAw=="
+                );
+                Json(json!({
+                    "status": "completed",
+                    "output": [
+                        {"type": "reasoning"},
+                        {"type": "message", "content": [{"type": "output_text", "text": "LUNA_OK"}]}
+                    ]
+                }))
+            },
+        ),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+    let api = Responses::new(reqwest::Client::new(), url, "fake-project-key".to_owned());
+    let answer = api
+        .respond(
+            "test",
+            Some(Image {
+                bytes: vec![0, 1, 2, 3],
+                extension: "png",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer, "LUNA_OK");
+    server.abort();
 }
