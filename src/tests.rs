@@ -26,7 +26,7 @@ async fn processes_telegram_messages_with_the_luna_cli() {
             "/bottest/getUpdates",
             post(move |Json(body): Json<Value>| async move {
                 assert_eq!(body["allowed_updates"], json!(["message"]));
-                if body["offset"] == 105 {
+                if body["offset"] == 106 {
                     offset_signal.notify_one();
                     return std::future::pending().await;
                 }
@@ -34,7 +34,7 @@ async fn processes_telegram_messages_with_the_luna_cli() {
                 Json(json!({
                     "ok": true,
                     "result": [
-                        {"update_id": 100, "message": {"message_id": 3, "chat": {"id": -1}, "text": "купил чай"}},
+                        {"update_id": 100, "message": {"message_id": 3, "chat": {"id": -1}, "from": {"id": 42}, "message_thread_id": 9, "text": "купил чай"}},
                         {"update_id": 101, "message": {"message_id": 4, "chat": {"id": -2}, "photo": [
                             {"file_id": "small", "width": 50, "height": 50},
                             {"file_id": "large", "width": 100, "height": 200}
@@ -45,7 +45,8 @@ async fn processes_telegram_messages_with_the_luna_cli() {
                         {"update_id": 103, "message": {"message_id": 6, "chat": {"id": -2}, "sticker": {
                             "file_id": "animated", "is_animated": true, "thumbnail": {"file_id": "preview"}
                         }}},
-                        {"update_id": 104, "message": {"message_id": 7, "chat": {"id": -2}, "video": {}}}
+                        {"update_id": 104, "message": {"message_id": 7, "chat": {"id": -2}, "video": {}}},
+                        {"update_id": 105, "message": {"message_id": 8, "chat": {"id": -1}, "from": {"id": 42}, "message_thread_id": 9, "text": "купил кофе"}}
                     ]
                 }))
             }),
@@ -103,7 +104,9 @@ done
 [ -z "${TELEGRAM_TOKEN:-}" ]
 prompt=$(/bin/cat)
 case "$prompt" in
+    *'купил чай'*'купил кофе'*) answer='хуечай\nхуекофе' ;;
     *'купил чай'*) answer='хуечай' ;;
+    *'купил кофе'*) answer='хуекофе' ;;
     *'содержимое всех фотографий'*)
         if [ -z "$media" ]; then
             answer='без вложения'
@@ -126,7 +129,7 @@ printf '{"type":"turn.completed"}\n'
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let telegram = Telegram::new(reqwest::Client::new(), &base, "test");
-    let luna = Luna::new(executable);
+    let luna = Model::Codex(Luna::new(executable));
     let poller = tokio::spawn(async move { poll(&telegram, &luna).await });
     timeout(Duration::from_secs(5), async {
         offset_advanced.notified().await;
@@ -138,16 +141,22 @@ printf '{"type":"turn.completed"}\n'
     let mut sent = sent.lock().await;
     sent.sort_by_key(|reply| reply["reply_parameters"]["message_id"].as_i64());
     assert_eq!(sent.len(), 5);
-    for ((message_id, chat_id), (reply, answer)) in [(3, -1), (4, -2), (5, -2), (6, -2), (7, -2)]
+    for ((message_id, chat_id), (reply, answer)) in [(4, -2), (5, -2), (6, -2), (7, -2), (8, -1)]
         .into_iter()
-        .zip(
-            sent.iter()
-                .zip(["хуечай", "фото", "стикер", "превью", "без вложения"]),
-        )
+        .zip(sent.iter().zip([
+            "фото",
+            "стикер",
+            "превью",
+            "без вложения",
+            "хуечай\nхуекофе",
+        ]))
     {
         assert_eq!(reply["reply_parameters"]["message_id"], message_id);
         assert_eq!(reply["chat_id"], chat_id);
         assert_eq!(reply["text"], answer);
+        if message_id == 8 {
+            assert_eq!(reply["message_thread_id"], 9);
+        }
     }
     server.abort();
 }
@@ -176,8 +185,51 @@ exit 1
 "#).unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     let error = Luna::new(executable)
-        .respond("test", None)
+        .respond("test", Vec::new())
         .await
         .unwrap_err();
     assert!(error.to_string().contains("failed"));
+}
+
+#[tokio::test]
+async fn project_key_uses_gpt6_luna_responses_for_text_and_images() {
+    let app = Router::new().route(
+        "/v1/responses",
+        post(
+            |headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers["authorization"], "Bearer fake-project-key");
+                assert_eq!(body["model"], "gpt-6-luna");
+                assert_eq!(body["store"], false);
+                assert_eq!(body["input"][0]["content"][0]["text"], "test");
+                assert_eq!(body["input"][0]["content"][1]["type"], "input_image");
+                assert_eq!(
+                    body["input"][0]["content"][1]["image_url"],
+                    "data:image/png;base64,AAECAw=="
+                );
+                Json(json!({
+                    "status": "completed",
+                    "output": [
+                        {"type": "reasoning"},
+                        {"type": "message", "content": [{"type": "output_text", "text": "LUNA_OK"}]}
+                    ]
+                }))
+            },
+        ),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+    let api = Responses::new(reqwest::Client::new(), url, "fake-project-key".to_owned());
+    let answer = api
+        .respond(
+            "test",
+            vec![Image {
+                bytes: vec![0, 1, 2, 3],
+                extension: "png",
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer, "LUNA_OK");
+    server.abort();
 }

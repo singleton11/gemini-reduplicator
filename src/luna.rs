@@ -16,7 +16,7 @@ impl Luna {
         Self { executable }
     }
 
-    pub async fn respond(&self, prompt: &str, image: Option<Image>) -> Result<String> {
+    pub async fn respond(&self, prompt: &str, images: Vec<Image>) -> Result<String> {
         let work = tempfile::tempdir().context("Creating a private Codex working directory")?;
         let mut command = Command::new(&self.executable);
         command
@@ -89,8 +89,10 @@ impl Luna {
                 command.env(variable, value);
             }
         }
-        if let Some(image) = image {
-            let path = work.path().join(format!("image.{}", image.extension));
+        for (index, image) in images.into_iter().enumerate() {
+            let path = work
+                .path()
+                .join(format!("image-{index}.{}", image.extension));
             std::fs::write(&path, image.bytes).context("Saving Telegram image for Codex")?;
             command.arg("--image").arg(path);
         }

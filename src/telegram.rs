@@ -20,6 +20,9 @@ pub struct Update {
 pub struct Message {
     pub message_id: i64,
     pub chat: Chat,
+    pub message_thread_id: Option<i64>,
+    from: Option<Chat>,
+    sender_chat: Option<Chat>,
     pub text: Option<String>,
     pub photo: Option<Vec<Photo>>,
     pub sticker: Option<Sticker>,
@@ -69,7 +72,28 @@ struct File {
     file_path: Option<String>,
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum Sender {
+    Chat(i64),
+    User(i64),
+    Unknown(i64),
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub struct BatchKey(i64, Option<i64>, Sender);
+
 impl Message {
+    pub fn batch_key(&self) -> BatchKey {
+        let sender = if let Some(chat) = &self.sender_chat {
+            Sender::Chat(chat.id)
+        } else if let Some(user) = &self.from {
+            Sender::User(user.id)
+        } else {
+            Sender::Unknown(self.message_id)
+        };
+        BatchKey(self.chat.id, self.message_thread_id, sender)
+    }
+
     pub fn image_id(&self) -> Option<&str> {
         if let Some(photos) = &self.photo {
             return photos
@@ -170,15 +194,15 @@ impl Telegram {
     }
 
     pub async fn reply(&self, message: &Message, text: &str) -> Result<()> {
-        self.request::<Value>(
-            "sendMessage",
-            json!({
-                "chat_id": message.chat.id,
-                "text": text,
-                "reply_parameters": { "message_id": message.message_id },
-            }),
-        )
-        .await?;
+        let mut payload = json!({
+            "chat_id": message.chat.id,
+            "text": text,
+            "reply_parameters": { "message_id": message.message_id },
+        });
+        if let Some(thread_id) = message.message_thread_id {
+            payload["message_thread_id"] = json!(thread_id);
+        }
+        self.request::<Value>("sendMessage", payload).await?;
         Ok(())
     }
 }
