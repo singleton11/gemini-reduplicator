@@ -8,11 +8,22 @@ mod tests;
 use anyhow::{Context, Result, bail};
 use luna::Luna;
 use responses::Responses;
-use std::{env, path::PathBuf, time::Duration};
-use telegram::{Image, Message, Telegram};
-use tokio::task::JoinSet;
+use std::{
+    collections::{HashMap, VecDeque},
+    env,
+    path::PathBuf,
+    time::Duration,
+};
+use telegram::{BatchKey, Image, Message, Telegram};
+use tokio::{
+    task::JoinSet,
+    time::{Instant, sleep_until},
+};
 
 const TEXT_PROMPT: &str = include_str!("../resources/prompt-template.txt");
+const BATCH_PROMPT: &str = include_str!("../resources/batch-prompt-template.txt");
+const QUIET_PERIOD: Duration = Duration::from_millis(1500);
+const MAX_BATCH_WAIT: Duration = Duration::from_secs(5);
 const IMAGE_PROMPT: &str = include_str!("../resources/batch-image-prompt-template.txt");
 
 #[derive(Clone)]
@@ -42,10 +53,10 @@ impl Model {
         }
     }
 
-    async fn respond(&self, prompt: &str, image: Option<Image>) -> Result<String> {
+    async fn respond(&self, prompt: &str, images: Vec<Image>) -> Result<String> {
         match self {
-            Self::Codex(client) => client.respond(prompt, image).await,
-            Self::OpenAi(client) => client.respond(prompt, image).await,
+            Self::Codex(client) => client.respond(prompt, images).await,
+            Self::OpenAi(client) => client.respond(prompt, images).await,
         }
     }
 }
@@ -75,7 +86,10 @@ async fn main() -> Result<()> {
         } else {
             "Reply with exactly LUNA_OK."
         };
-        println!("{}", luna.respond(prompt, image).await?);
+        println!(
+            "{}",
+            luna.respond(prompt, image.into_iter().collect()).await?
+        );
         return Ok(());
     }
 
@@ -99,69 +113,144 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+struct PendingBatch {
+    messages: Vec<Message>,
+    deadline: Instant,
+    max_deadline: Instant,
+}
+
 async fn poll(telegram: &Telegram, luna: &Model) {
     let mut offset = 0;
     let mut workers = JoinSet::new();
+    let mut pending = HashMap::<BatchKey, PendingBatch>::new();
+    let mut ready = VecDeque::new();
+
     loop {
-        let updates = match telegram.updates(offset).await {
-            Ok(updates) => updates,
-            Err(error) => {
-                eprintln!("{error:#}");
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
+        let updates = next_updates(telegram, offset);
+        tokio::pin!(updates);
+        let updates = loop {
+            while workers.len() < 16 {
+                let Some(messages) = ready.pop_front() else {
+                    break;
+                };
+                let telegram = telegram.clone();
+                let luna = luna.clone();
+                workers.spawn(async move {
+                    if let Err(error) = process_batch(&telegram, &luna, messages).await {
+                        eprintln!("Error processing Telegram batch: {error:#}");
+                    }
+                });
+            }
+
+            let next_batch = pending
+                .iter()
+                .min_by_key(|(_, batch)| batch.deadline)
+                .map(|(key, batch)| (*key, batch.deadline));
+
+            tokio::select! {
+                biased;
+                key = wait_for_batch(next_batch) => {
+                    if let Some(batch) = pending.remove(&key) {
+                        ready.push_back(batch.messages);
+                    }
+                }
+                result = workers.join_next(), if !workers.is_empty() => {
+                    if let Some(Err(error)) = result {
+                        eprintln!("Message worker failed: {error}");
+                    }
+                }
+                updates = &mut updates, if ready.is_empty() => break updates,
             }
         };
+
+        let now = Instant::now();
         for update in updates {
             offset = offset.max(update.update_id + 1);
             let Some(message) = update.message else {
                 continue;
             };
-            while workers.len() >= 16 {
-                if let Some(Err(error)) = workers.join_next().await {
-                    eprintln!("Message worker failed: {error}");
-                }
-            }
-            let telegram = telegram.clone();
-            let luna = luna.clone();
-            workers.spawn(async move {
-                let message_id = message.message_id;
-                if let Err(error) = process_message(&telegram, &luna, message).await {
-                    eprintln!("Error processing Telegram message {message_id}: {error:#}");
-                }
-            });
+            let batch = pending
+                .entry(message.batch_key())
+                .or_insert_with(|| PendingBatch {
+                    messages: Vec::new(),
+                    deadline: now,
+                    max_deadline: now + MAX_BATCH_WAIT,
+                });
+            batch.messages.push(message);
+            batch.deadline = (now + QUIET_PERIOD).min(batch.max_deadline);
         }
-        while let Some(result) = workers.try_join_next() {
-            if let Err(error) = result {
-                eprintln!("Message worker failed: {error}");
+    }
+}
+
+async fn next_updates(telegram: &Telegram, offset: i64) -> Vec<telegram::Update> {
+    loop {
+        match telegram.updates(offset).await {
+            Ok(updates) => return updates,
+            Err(error) => {
+                eprintln!("{error:#}");
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }
     }
 }
 
-async fn process_message(telegram: &Telegram, luna: &Model, message: Message) -> Result<()> {
-    let (prompt, image) = match message
+async fn wait_for_batch(next_batch: Option<(BatchKey, Instant)>) -> BatchKey {
+    match next_batch {
+        Some((key, deadline)) => {
+            sleep_until(deadline).await;
+            key
+        }
+        None => std::future::pending().await,
+    }
+}
+
+async fn process_batch(telegram: &Telegram, luna: &Model, messages: Vec<Message>) -> Result<()> {
+    let last = messages.last().context("Empty Telegram batch")?;
+    let mut images = Vec::new();
+    let mut inputs = Vec::new();
+    for message in &messages {
+        if let Some(text) = message
+            .text
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+        {
+            inputs.push(text.to_owned());
+        } else {
+            if let Some(id) = message.image_id() {
+                match telegram.image(id).await {
+                    Ok(image) => {
+                        images.push(image);
+                        inputs.push(format!("[изображение {}]", images.len()));
+                        continue;
+                    }
+                    Err(error) => eprintln!(
+                        "Telegram message {} has no usable image: {error:#}",
+                        message.message_id
+                    ),
+                }
+            }
+            inputs.push("[сообщение без текста или доступного изображения]".to_owned());
+        }
+    }
+
+    let prompt = if inputs.len() > 1 {
+        let list = inputs
+            .iter()
+            .enumerate()
+            .map(|(index, input)| format!("{}. {input}", index + 1))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        BATCH_PROMPT.replace("{{ placeholder }}", &list)
+    } else if last
         .text
         .as_deref()
-        .filter(|text| !text.trim().is_empty())
+        .is_some_and(|text| !text.trim().is_empty())
     {
-        Some(text) => (TEXT_PROMPT.replace("{{ placeholder }}", text), None),
-        None => {
-            let image = match message.image_id() {
-                Some(id) => match telegram.image(id).await {
-                    Ok(image) => Some(image),
-                    Err(error) => {
-                        eprintln!(
-                            "Telegram message {} has no usable image: {error:#}",
-                            message.message_id
-                        );
-                        None
-                    }
-                },
-                None => None,
-            };
-            (IMAGE_PROMPT.replace("{{ text_content }}", ""), image)
-        }
+        TEXT_PROMPT.replace("{{ placeholder }}", &inputs[0])
+    } else {
+        IMAGE_PROMPT.replace("{{ text_content }}", "")
     };
-    let response = luna.respond(&prompt, image).await?;
-    telegram.reply(&message, &response).await
+
+    let response = luna.respond(&prompt, images).await?;
+    telegram.reply(last, &response).await
 }

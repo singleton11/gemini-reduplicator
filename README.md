@@ -1,6 +1,6 @@
 # Gemini Reduplicator
 
-A Telegram bot that replies in Russian using «хуефикация». It reads ordinary message updates by long polling and replies to each original message. For photos it uses the largest supplied size. For static stickers it uses the sticker image, and for animated and video stickers it uses the Telegram thumbnail when available.
+A Telegram bot that replies in Russian using «хуефикация». It reads ordinary message updates by long polling. Messages from the same sender in the same chat and topic are grouped after 1.5 seconds of quiet, or after at most 5 seconds from the first message in a burst. The bot replies to the last message with one line per message in the group. For photos it uses the largest supplied size. For static stickers it uses the sticker image, and for animated and video stickers it uses the Telegram thumbnail when available.
 
 ## Run locally
 

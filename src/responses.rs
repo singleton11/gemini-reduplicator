@@ -23,9 +23,9 @@ impl Responses {
         }
     }
 
-    pub async fn respond(&self, prompt: &str, image: Option<Image>) -> Result<String> {
+    pub async fn respond(&self, prompt: &str, images: Vec<Image>) -> Result<String> {
         let mut content = vec![json!({"type": "input_text", "text": prompt})];
-        if let Some(image) = image {
+        for image in images {
             let mime = match image.extension {
                 "jpg" => "image/jpeg",
                 "png" => "image/png",
