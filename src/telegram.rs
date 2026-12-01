@@ -14,6 +14,14 @@ pub struct Telegram {
 pub struct Update {
     pub update_id: i64,
     pub message: Option<Message>,
+    pub callback_query: Option<CallbackQuery>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CallbackQuery {
+    pub id: String,
+    pub data: Option<String>,
+    pub message: Option<Message>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,9 +156,52 @@ impl Telegram {
     pub async fn updates(&self, offset: i64) -> Result<Vec<Update>> {
         self.request(
             "getUpdates",
-            json!({ "offset": offset, "timeout": 10, "allowed_updates": ["message"] }),
+            json!({ "offset": offset, "timeout": 10, "allowed_updates": ["message", "callback_query"] }),
         )
         .await
+    }
+
+    pub async fn username(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct BotUser {
+            username: String,
+        }
+
+        let bot: BotUser = self.request("getMe", json!({})).await?;
+        Ok(bot.username)
+    }
+
+    pub async fn send_menu(&self, message: &Message, text: &str, keyboard: Value) -> Result<()> {
+        let mut payload = json!({
+            "chat_id": message.chat.id,
+            "text": text,
+            "reply_markup": keyboard,
+        });
+        if let Some(thread_id) = message.message_thread_id {
+            payload["message_thread_id"] = json!(thread_id);
+        }
+        self.request::<Value>("sendMessage", payload).await?;
+        Ok(())
+    }
+
+    pub async fn edit_menu(&self, message: &Message, text: &str, keyboard: Value) -> Result<()> {
+        self.request::<Value>(
+            "editMessageText",
+            json!({
+                "chat_id": message.chat.id,
+                "message_id": message.message_id,
+                "text": text,
+                "reply_markup": keyboard,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn answer_callback(&self, id: &str) -> Result<()> {
+        self.request::<bool>("answerCallbackQuery", json!({"callback_query_id": id}))
+            .await?;
+        Ok(())
     }
 
     pub async fn image(&self, file_id: &str) -> Result<Image> {

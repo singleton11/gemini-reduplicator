@@ -21,12 +21,16 @@ async fn processes_telegram_messages_with_the_luna_cli() {
     let all_replied = Arc::new(Notify::new());
     let offset_signal = offset_advanced.clone();
     let reply_signal = all_replied.clone();
+    let answered = Arc::new(Notify::new());
+    let answer_signal = answered.clone();
+    let edited = Arc::new(Notify::new());
+    let edit_signal = edited.clone();
     let app = Router::new()
         .route(
             "/bottest/getUpdates",
             post(move |Json(body): Json<Value>| async move {
-                assert_eq!(body["allowed_updates"], json!(["message"]));
-                if body["offset"] == 106 {
+                assert_eq!(body["allowed_updates"], json!(["message", "callback_query"]));
+                if body["offset"] == 109 {
                     offset_signal.notify_one();
                     return std::future::pending().await;
                 }
@@ -46,9 +50,35 @@ async fn processes_telegram_messages_with_the_luna_cli() {
                             "file_id": "animated", "is_animated": true, "thumbnail": {"file_id": "preview"}
                         }}},
                         {"update_id": 104, "message": {"message_id": 7, "chat": {"id": -2}, "video": {}}},
-                        {"update_id": 105, "message": {"message_id": 8, "chat": {"id": -1}, "from": {"id": 42}, "message_thread_id": 9, "text": "купил кофе"}}
+                        {"update_id": 105, "message": {"message_id": 8, "chat": {"id": -1}, "from": {"id": 42}, "message_thread_id": 9, "text": "купил кофе"}},
+                        {"update_id": 106, "message": {"message_id": 9, "chat": {"id": -3}, "message_thread_id": 10, "text": "/frequency@fixture_bot средне"}},
+                        {"update_id": 107, "callback_query": {"id": "set-rare", "data": "frequency:rare", "message": {"message_id": 10, "chat": {"id": -3}}}},
+                        {"update_id": 108, "message": {"message_id": 11, "chat": {"id": -3}, "text": "этот батч пропускаем"}}
                     ]
                 }))
+            }),
+        )
+        .route(
+            "/bottest/getMe",
+            post(|| async { Json(json!({"ok": true, "result": {"username": "fixture_bot"}})) }),
+        )
+        .route(
+            "/bottest/answerCallbackQuery",
+            post(move |Json(body): Json<Value>| async move {
+                assert_eq!(body["callback_query_id"], "set-rare");
+                answer_signal.notify_one();
+                Json(json!({"ok": true, "result": true}))
+            }),
+        )
+        .route(
+            "/bottest/editMessageText",
+            post(move |Json(body): Json<Value>| async move {
+                assert_eq!(body["chat_id"], -3);
+                assert_eq!(body["message_id"], 10);
+                assert!(body["text"].as_str().unwrap().contains("редко"));
+                assert_eq!(body["reply_markup"]["inline_keyboard"][0][2]["text"], "✓ Редко");
+                edit_signal.notify_one();
+                Json(json!({"ok": true, "result": {}}))
             }),
         )
         .route(
@@ -71,6 +101,12 @@ async fn processes_telegram_messages_with_the_luna_cli() {
             "/bottest/sendMessage",
             post(
                 move |State(sent): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
+                    if body["chat_id"] == -3 {
+                        assert_eq!(body["message_thread_id"], 10);
+                        assert!(body["text"].as_str().unwrap().contains("средне"));
+                        assert_eq!(body["reply_markup"]["inline_keyboard"][0][1]["text"], "✓ Средне");
+                        return Json(json!({"ok": true, "result": {}}));
+                    }
                     let mut sent = sent.lock().await;
                     sent.push(body);
                     if sent.len() == 5 {
@@ -134,6 +170,8 @@ printf '{"type":"turn.completed"}\n'
     timeout(Duration::from_secs(5), async {
         offset_advanced.notified().await;
         all_replied.notified().await;
+        answered.notified().await;
+        edited.notified().await;
     })
     .await
     .unwrap();
