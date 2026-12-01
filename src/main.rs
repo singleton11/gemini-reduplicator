@@ -1,3 +1,4 @@
+mod frequency;
 mod luna;
 mod responses;
 mod telegram;
@@ -6,6 +7,7 @@ mod telegram;
 mod tests;
 
 use anyhow::{Context, Result, bail};
+use frequency::Frequency;
 use luna::Luna;
 use responses::Responses;
 use std::{
@@ -121,6 +123,7 @@ struct PendingBatch {
 
 async fn poll(telegram: &Telegram, luna: &Model) {
     let mut offset = 0;
+    let mut frequency = Frequency::default();
     let mut workers = JoinSet::new();
     let mut pending = HashMap::<BatchKey, PendingBatch>::new();
     let mut ready = VecDeque::new();
@@ -150,7 +153,9 @@ async fn poll(telegram: &Telegram, luna: &Model) {
             tokio::select! {
                 biased;
                 key = wait_for_batch(next_batch) => {
-                    if let Some(batch) = pending.remove(&key) {
+                    if let Some(batch) = pending.remove(&key)
+                        && frequency.should_reply(batch.messages[0].chat.id)
+                    {
                         ready.push_back(batch.messages);
                     }
                 }
@@ -166,9 +171,23 @@ async fn poll(telegram: &Telegram, luna: &Model) {
         let now = Instant::now();
         for update in updates {
             offset = offset.max(update.update_id + 1);
+            if let Some(query) = update.callback_query {
+                if let Err(error) = frequency.handle_callback(telegram, query).await {
+                    eprintln!("Handling frequency button: {error:#}");
+                }
+                continue;
+            }
             let Some(message) = update.message else {
                 continue;
             };
+            match frequency.handle_command(telegram, &message).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!("Handling frequency command: {error:#}");
+                    continue;
+                }
+            }
             let batch = pending
                 .entry(message.batch_key())
                 .or_insert_with(|| PendingBatch {
